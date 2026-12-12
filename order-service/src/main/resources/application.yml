@@ -20,6 +20,16 @@ spring:
     password: ${ACTIVEMQ_PASSWORD:admin}
     pool:
       enabled: false
+  jackson:
+    default-property-inclusion: non_null
+
+app:
+  queues:
+    order-created: order.created
+  outbox:
+    # How often the publisher polls the outbox table (ms)
+    poll-interval-ms: 1000
+    batch-size: 50
 
 management:
   endpoints:

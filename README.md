@@ -11,7 +11,9 @@ Architecture, use case and sequence diagrams and the data model are in [docs/des
 
 ## Current status
 
-The environment and database schemas are in place and both services start and connect to MySQL and ActiveMQ. The business features (REST API, outbox, payment consumer, retry/DLQ) are being added step by step, see the git history.
+- Environment, schemas and both services start and connect to MySQL and ActiveMQ.
+- **Order Service** exposes the REST API, writes the order and outbox event in one transaction, and publishes `OrderCreated` to ActiveMQ.
+- Payment consumer, payment-result handling, retry/DLQ and the remaining docs are next.
 
 ## Prerequisites
 
@@ -44,6 +46,35 @@ curl localhost:8082/actuator/health
 ```
 
 Both should return `"status":"UP"` with `db` and `jms` components `UP`.
+
+### Create an order (Order Service)
+
+```bash
+curl -X POST localhost:8081/api/orders -H 'Content-Type: application/json' \
+  -d '{"customerId":1001,"amount":150.00,"currency":"SGD"}'
+
+# replace ORD-... with the orderId from the response
+curl localhost:8081/api/orders/ORD-...
+curl localhost:8081/api/orders/ORD-.../status
+curl -X POST localhost:8081/api/orders/ORD-.../cancel   # only while PENDING
+```
+
+Within about a second the outbox publisher should move the order to `PAYMENT_PROCESSING` and put a message on the `order.created` queue (visible in the ActiveMQ console). Nothing consumes it yet.
+
+| Method | Path | Result |
+|---|---|---|
+| POST | `/api/orders` | `201`, order is `PENDING` |
+| GET | `/api/orders/{orderId}` | `200`, `404` |
+| POST | `/api/orders/{orderId}/cancel` | `200`, `409` if not `PENDING`, `404` |
+| GET | `/api/orders/{orderId}/status` | `200` `{orderId, status}`, `404` |
+
+### Run Order Service tests
+
+```bash
+cd order-service && mvn test
+```
+
+Uses an embedded ActiveMQ broker and H2 (MySQL mode). Docker is not required.
 
 ### Look at the database
 

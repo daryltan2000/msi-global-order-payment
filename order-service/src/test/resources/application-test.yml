@@ -1,0 +1,17 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:orders-${random.uuid};MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+  activemq:
+    broker-url: vm://localhost?create=false
+    user:
+    password:
+  jms:
+    template:
+      receive-timeout: 3s
+
+app:
+  outbox:
+    # tests trigger the publisher explicitly
+    poll-interval-ms: 3600000

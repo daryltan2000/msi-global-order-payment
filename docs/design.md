@@ -19,6 +19,11 @@ flowchart LR
 | Data | One MySQL server, **one schema and one DB user per service** (`orders_db`/`order_app`, `payments_db`/`payment_app`). No cross-schema access. Schema managed by Flyway. |
 | Messaging | ActiveMQ Classic. Queues: `order.created`, `payment.completed`, `payment.failed` |
 
+## Patterns used (so far)
+
+- **Transactional Outbox** (Order Service): `OrderCreated` is written to `outbox_events` in the same DB transaction as the order. A scheduled poller publishes it afterwards.
+- **State**: `OrderStatus` declares legal transitions and `Order.transitionTo()` enforces them.
+
 ## Use case diagram
 
 ```mermaid
@@ -82,6 +87,65 @@ sequenceDiagram
     C->>O: GET /api/orders/{id}/status
     O-->>C: PAID
 ```
+
+## Sequence diagram - ActiveMQ down
+
+sequenceDiagram
+    participant C as Client
+    participant O as OrderService
+    participant ODB as orders_db
+    participant MQ as ActiveMQ
+
+    C->>O: POST /api/orders
+    Note over O,ODB: one transaction
+    O->>ODB: insert orders + outbox_events (NEW)
+    O-->>C: 201 Created (PENDING)
+    Note over MQ: broker unavailable
+    O->>MQ: send OrderCreated
+    MQ-->>O: connection error
+    O->>ODB: outbox stays NEW, attempts++, last_error set
+    Note over O,ODB: next poll retries until the broker is back
+    O->>MQ: send OrderCreated
+    MQ-->>O: ok
+    Note over O,ODB: one transaction
+    O->>ODB: outbox SENT + order PAYMENT_PROCESSING
+```
+
+## Sequence diagram - cancel versus publish
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant O as OrderService
+    participant ODB as orders_db
+    participant Pub as OutboxPublisher
+    participant MQ as ActiveMQ
+
+    C->>O: POST /api/orders
+    O->>ODB: orders PENDING + outbox NEW
+    C->>O: POST /api/orders/{id}/cancel
+    Note over O,ODB: one transaction
+    O->>ODB: order CANCELLED + outbox SKIPPED
+    Pub->>ODB: fetch NEW (empty for this order)
+    Note over Pub,MQ: nothing is published
+```
+
+Cancel marks every remaining `NEW` outbox row `SKIPPED` in the same transaction. The publisher also re-checks `stillPublishable` just before sending, which narrows the race if cancel commits after the poller fetched the row. A send that already left the process cannot be recalled; that residual window needs compensation (see payment-result handling later).
+
+## Order states
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> PAYMENT_PROCESSING: OrderCreated published
+    PENDING --> CANCELLED: cancel
+    PENDING --> PAID: result arrives early
+    PENDING --> PAYMENT_FAILED: result arrives early
+    PAYMENT_PROCESSING --> PAID: PaymentCompleted
+    PAYMENT_PROCESSING --> PAYMENT_FAILED: PaymentFailed
+```
+
+Cancel is only allowed while `PENDING`; afterwards the order is already with the payment service, so it returns `409`. Moving to `PAYMENT_PROCESSING` is a conditional update: only when the order is still `PENDING`, so an early payment result cannot be overwritten.
 
 ## Data model
 
