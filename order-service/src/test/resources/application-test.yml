@@ -15,3 +15,9 @@ app:
   outbox:
     # tests trigger the publisher explicitly
     poll-interval-ms: 3600000
+  jms:
+    redelivery:
+      max-redeliveries: 2
+      initial-delay-ms: 100
+      backoff-multiplier: 1.0
+      use-exponential-backoff: false

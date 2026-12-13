@@ -11,6 +11,7 @@ flowchart LR
     PaymentService --> PaymentsDB[(payments_db)]
     PaymentService -->|PaymentCompleted / PaymentFailed| MQ
     MQ -->|payment.completed / payment.failed| OrderService
+    MQ -.->|after retries| DLQ[[DLQ.order.created]]
 ```
 
 | Concern | Choice |
@@ -166,6 +167,10 @@ stateDiagram-v2
 
 Cancel is only allowed while `PENDING`; afterwards the order is already with the payment service, so it returns `409`. Moving to `PAYMENT_PROCESSING` is a conditional update: only when the order is still `PENDING`, so an early payment result cannot be overwritten.
 
+A `PaymentCompleted` / `PaymentFailed` for a `CANCELLED` order is logged and ignored (idempotent on `eventId` via `processed_events`). A real system would trigger a refund; that is out of scope here.
+
+Retry counts, DLQ names, diagnosis and safe replay: [retry-dlq.md](retry-dlq.md).
+
 ## Data model
 
 Each service owns its schema. The two schemas share no foreign keys; they only share the business key `order_id`, carried in events. The dotted lines below are logical links (rows written in the same transaction), not database foreign keys.
@@ -234,3 +239,34 @@ erDiagram
 ```
 
 Both outbox tables are physically named `outbox_events`, each in its own schema.
+
+## Why not update the DB and then publish to ActiveMQ?
+
+Writing to a database and to a broker are two separate systems with no shared transaction (without heavyweight XA). Doing both in sequence always leaves a gap:
+
+1. **Commit, then publish**: the app crashes (or the broker is down) after the commit. The order exists but `OrderCreated` is never sent, so it stays `PENDING` forever.
+2. **Publish, then commit**: the commit fails (or the app crashes) after the publish. Payment Service charges a customer for an order that does not exist.
+
+With the outbox, the request only performs one local ACID transaction (order + outbox row). Publishing is a separate, retryable step that reads committed data, so the two cannot diverge. The trade-off is **at-least-once** delivery (an event can be published twice), which is handled by idempotent consumers.
+
+## Failure scenarios
+
+| Scenario | What happens | Where it is demonstrated |
+|---|---|---|
+| **DB failure while creating an order** | The single transaction rolls back: no order and no outbox row; the client gets a 5xx. Nothing was published. | `OrderTransactionTest.failureWhileWritingOutboxRollsBackTheOrder` |
+| **App crashes after commit, before publishing** | The outbox row is already `NEW`. After restart the poller publishes it. | outbox design; `OutboxPublisherTest` |
+| **App crashes after publish, before marking `SENT`** | The event is published again on restart (duplicate). Payment Service ignores it. | idempotency tests |
+| **ActiveMQ unavailable** | `POST /api/orders` still succeeds. The outbox row stays `NEW`; `attempts` / `last_error` update; publishing resumes when the broker is back. | `OutboxPublisherTest.committedEventSurvivesBrokerOutageAndIsPublishedLater` |
+| **Payment Service down** | Durable `order.created` messages wait on the queue. Orders stay `PAYMENT_PROCESSING` until the service restarts. | `docker compose stop payment-service` |
+| **Duplicate event** | Payment Service finds the existing row for `order_id` and skips. Unique constraints guard concurrent consumers. Order Service ignores repeated `eventId`s via `processed_events`. | `PaymentFlowTest`, `PaymentCrashBeforeAckTest`, `PaymentResultListenerTest` |
+| **Payment declined** | `FAILED` transaction + `PaymentFailed`; order becomes `PAYMENT_FAILED`. Acknowledged, not retried. | `PaymentFlowTest.businessValidationFailure...`; customer `9999` |
+| **Gateway timeout / 503** | Transient: rollback, redelivery with back-off, then `DLQ.order.created`. | [retry-dlq.md](retry-dlq.md); customer `5555` |
+| **Cancel racing with payment** | Optimistic locking on `orders`; a result for a cancelled order is logged and ignored. | `PaymentResultListenerTest.paymentResultForCancelledOrderIsIgnored` |
+
+## Known limitations (deliberate for a take-home)
+
+- Single outbox publisher instance per service. Scale out with `SELECT ... FOR UPDATE SKIP LOCKED`.
+- Polling (~1s) adds a little latency compared to CDC (e.g. Debezium).
+- Outbox rows and `processed_events` are not purged.
+- No authentication on the REST APIs.
+- A send that already left the process after cancel cannot be recalled; residual window needs compensation (refund) in production.

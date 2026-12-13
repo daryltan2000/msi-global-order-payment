@@ -1,25 +1,41 @@
 # msi-global-order-payment
 
-A take-home practical coding assignment: an Order and Payment platform built from two Spring Boot microservices that communicate through ActiveMQ.
+Order and Payment platform built as two Spring Boot microservices that communicate through ActiveMQ.
 
-- Java 21, Spring Boot 3.3, Spring Data JPA, Flyway
-- MySQL 8 (one schema and one DB user per service)
-- ActiveMQ Classic
-- Docker Compose for the whole environment
+Demonstrates ACID transactions, the transactional outbox, idempotent consumers, retries, and a dead letter queue.
 
-Architecture, use case and sequence diagrams and the data model are in [docs/design.md](docs/design.md).
+| Stack | Choice |
+|---|---|
+| Language / framework | Java 21, Spring Boot 3.3, Spring Data JPA, Flyway |
+| Databases | MySQL 8 — one schema and one DB user per service |
+| Messaging | ActiveMQ Classic, per-queue DLQs (`DLQ.<queue>`) |
+| Run | `docker compose up --build` |
 
-## Current status
+```
+Client --REST--> order-service --OrderCreated--> ActiveMQ --> payment-service
+                       ^                                           |
+                       +--- PaymentCompleted / PaymentFailed <-----+
+```
 
-- Environment, schemas and both services start and connect to MySQL and ActiveMQ.
-- **Order Service** exposes the REST API, writes the order and outbox event in one transaction, and publishes `OrderCreated` to ActiveMQ.
-- **Payment Service** consumes `OrderCreated`, runs a mocked payment (idempotent on `order_id`), and publishes `PaymentCompleted` / `PaymentFailed`.
-- Order Service does **not** apply payment results yet, so order status stays `PAYMENT_PROCESSING` after payment. Custom per-queue DLQ config is next.
+Docs:
+- [docs/design.md](docs/design.md) — architecture, patterns, use case / sequence / state diagrams, data model, dual-write rationale, failure scenarios
+- [docs/retry-dlq.md](docs/retry-dlq.md) — retry count, delays, DLQ names, diagnosis, safe replay
+
+## Design choices (short)
+
+| Area | Choice |
+|---|---|
+| Microservice patterns | Transactional outbox, database-per-service, event-driven choreography |
+| OOAD patterns | **Strategy** (`PaymentProcessor` / `MockPaymentProcessor`), **State** (`OrderStatus` transitions) |
+| Idempotency | Payment Service: unique `order_id`. Order Service: `processed_events.event_id` |
+| Consistency | Strict ACID inside each service; eventual consistency between services via at-least-once messaging |
+
+Why not “update the DB, then publish to ActiveMQ”? Those are two systems with no shared transaction. Commit-then-publish can leave an order with no event; publish-then-commit can charge for an order that never existed. The outbox writes the event in the same DB transaction as the business change and publishes afterwards. Full explanation and the failure-scenario table: [docs/design.md](docs/design.md).
 
 ## Prerequisites
 
-- Docker with Docker Compose v2
-- Nothing else is required to run it. Java and Maven are only needed if you want to build outside Docker (JDK 21 and Maven 3.9+).
+- Docker with Compose v2
+- JDK 21 + Maven 3.9+ only if you run tests or services outside Docker
 
 ## Run
 
@@ -27,125 +43,149 @@ Architecture, use case and sequence diagrams and the data model are in [docs/des
 docker compose up --build
 ```
 
-The first build downloads Maven dependencies and takes a few minutes. Run it in the background with `-d` if you prefer.
+First build downloads dependencies and takes a few minutes. Use `-d` to run in the background.
 
 | What | URL / address | Credentials |
 |---|---|---|
 | Order Service | http://localhost:8081 | |
 | Payment Service | http://localhost:8082 | |
-| ActiveMQ web console | http://localhost:8161 | admin / admin |
-| ActiveMQ broker (OpenWire) | tcp://localhost:61616 | admin / admin |
+| ActiveMQ console | http://localhost:8161 | admin / admin |
+| ActiveMQ (OpenWire) | tcp://localhost:61616 | admin / admin |
 | MySQL | localhost:3306 | root / root |
 
-## Check that it works
-
-Each service exposes a health endpoint that checks MySQL and ActiveMQ:
+Health (MySQL + ActiveMQ):
 
 ```bash
-curl localhost:8081/actuator/health
-curl localhost:8082/actuator/health
+curl -s localhost:8081/actuator/health
+curl -s localhost:8082/actuator/health
 ```
 
-Both should return `"status":"UP"` with `db` and `jms` components `UP`.
+Both should show `"status":"UP"` with `db` and `jms` also `UP`.
 
-### Create an order (Order Service)
+## Try the happy path
 
 ```bash
-curl -X POST localhost:8081/api/orders -H 'Content-Type: application/json' \
+curl -s -X POST localhost:8081/api/orders \
+  -H 'Content-Type: application/json' \
   -d '{"customerId":1001,"amount":150.00,"currency":"SGD"}'
-
-# replace ORD-... with the orderId from the response
-curl localhost:8081/api/orders/ORD-...
-curl localhost:8081/api/orders/ORD-.../status
-curl -X POST localhost:8081/api/orders/ORD-.../cancel   # only while PENDING
 ```
 
-Within about a second the outbox publisher moves the order to `PAYMENT_PROCESSING`, Payment Service consumes the message, and you can look up the payment:
+Copy `orderId`, wait a few seconds:
 
 ```bash
-curl localhost:8082/api/payments/ORD-...
+curl -s localhost:8081/api/orders/ORD-xxxxxxxx/status
+curl -s localhost:8082/api/payments/ORD-xxxxxxxx
 ```
 
-Expect `"status":"COMPLETED"` (or `"FAILED"` for declined cases below). The order itself stays `PAYMENT_PROCESSING` until the next step wires payment-result handling.
+Expect order `PAID` and payment `COMPLETED`.
 
-Demo customers for the mock gateway:
+### Demo customers (mock gateway)
 
 | customerId | Behaviour |
 |---|---|
-| any other | payment succeeds |
-| `9999` | declined → `PaymentFailed` |
+| any other | payment succeeds → order `PAID` |
+| `9999` | declined → order `PAYMENT_FAILED` |
 | `5556` | gateway fails twice, then succeeds (retry) |
-| `5555` | gateway always times out (retried, then dead-lettered) |
+| `5555` | gateway always times out → after ~60s message is in `DLQ.order.created`, order stays `PAYMENT_PROCESSING` |
+
+### Outages you can try
+
+```bash
+docker compose stop payment-service   # create orders; messages wait on the queue
+docker compose start payment-service  # they are processed when it comes back
+
+docker compose stop activemq          # create still succeeds (outbox stays NEW)
+docker compose start activemq         # publisher retries and catches up
+```
+
+## REST API
 
 | Method | Path | Result |
 |---|---|---|
-| POST | `/api/orders` | `201`, order is `PENDING` |
+| POST | `/api/orders` | `201` with order (`PENDING`), `400` if invalid |
 | GET | `/api/orders/{orderId}` | `200`, `404` |
 | POST | `/api/orders/{orderId}/cancel` | `200`, `409` if not `PENDING`, `404` |
 | GET | `/api/orders/{orderId}/status` | `200` `{orderId, status}`, `404` |
-| GET | `/api/payments/{orderId}` | `200` payment view, `404` if not processed yet |
+| GET | `/api/payments/{orderId}` | `200` payment view, `404` if not processed |
 
-### Run tests
+Order states: `PENDING` → `PAYMENT_PROCESSING` → `PAID` or `PAYMENT_FAILED`. `CANCELLED` only from `PENDING`.
 
-Use **JDK 21** (Mockito in these tests does not support newer JDKs yet):
+Event shape (every event has a unique `eventId`):
 
-```bash
-export JAVA_HOME=$(/usr/libexec/java_home -v 21)   # or your JDK 21 path
-cd order-service && mvn test
-cd ../payment-service && mvn test
+```json
+{
+  "eventId": "EVT-9F3A1C2B7D10",
+  "eventType": "OrderCreated",
+  "orderId": "ORD-7450C62F3D49",
+  "customerId": 1001,
+  "amount": 150.00,
+  "currency": "SGD"
+}
 ```
 
-Uses an embedded ActiveMQ broker and H2 (MySQL mode). Docker is not required.
+## Failure scenarios (summary)
 
-### Look at the database
+| Scenario | Expected behaviour |
+|---|---|
+| DB failure on create | Transaction rolls back; no order, no outbox row, nothing published |
+| ActiveMQ down | Create still succeeds; outbox stays `NEW` and is published when the broker returns |
+| Payment Service down | Durable `order.created` messages wait until the service is back |
+| Duplicate / redelivered `OrderCreated` | Exactly one `payment_transaction` (`UNIQUE order_id`) |
+| Payment declined | `PaymentFailed`; order becomes `PAYMENT_FAILED` (not retried) |
+| Transient gateway failure | Redeliver with back-off; after 5 redeliveries → `DLQ.order.created` |
 
-Flyway creates the tables on startup. Open a MySQL shell inside the container:
+Detail, which tests cover each case, and DLQ replay: [docs/design.md](docs/design.md) and [docs/retry-dlq.md](docs/retry-dlq.md).
+
+## Tests
+
+Use **JDK 21** (Mockito / Byte Buddy in these tests do not support newer JDKs yet):
+
+```bash
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+cd order-service && mvn test       # unit, API, TX, outbox, payment-result, DLQ
+cd ../payment-service && mvn test  # processor, idempotency, crash-before-ACK, retry/DLQ
+```
+
+Embedded ActiveMQ + H2 (MySQL mode). Docker is not required for tests.
+
+| Required area | Where |
+|---|---|
+| Unit | `OrderStatusTest`, `MockPaymentProcessorTest` |
+| Repository | `OrderRepositoryTest`, `PaymentRepositoryTest` |
+| REST | `OrderApiTest` |
+| Transactions | `OrderTransactionTest`, `PaymentTransactionTest` |
+| ActiveMQ producer/consumer | `OutboxPublisherTest`, `PaymentFlowTest`, `PaymentResultListenerTest` |
+| Duplicate / idempotency | `PaymentFlowTest`, `PaymentCrashBeforeAckTest`, `PaymentResultListenerTest` |
+
+## Database
 
 ```bash
 docker compose exec mysql mysql -uroot -proot orders_db
 docker compose exec mysql mysql -uroot -proot payments_db
 ```
 
-```sql
-SHOW TABLES;
-DESCRIBE orders;
-```
+| Schema | User | Tables |
+|---|---|---|
+| `orders_db` | `order_app` | `orders`, `outbox_events`, `processed_events` |
+| `payments_db` | `payment_app` | `payment_transaction`, `outbox_events` |
 
-| Schema | Tables |
-|---|---|
-| `orders_db` (user `order_app`) | `orders`, `outbox_events`, `processed_events` |
-| `payments_db` (user `payment_app`) | `payment_transaction`, `outbox_events` |
-
-Each service can only access its own schema.
-
-## Stop and reset
+## Stop / reset
 
 ```bash
-docker compose down        # stop, keep data
-docker compose down -v     # stop and delete all data (fresh database next time)
+docker compose down        # keep volumes
+docker compose down -v     # wipe MySQL and ActiveMQ data
 ```
 
-Use `down -v` if you change a migration file, because Flyway rejects changed migrations on an existing database.
+Use `down -v` after editing a Flyway migration (checksum mismatch otherwise).
 
-## Running a service without Docker
-
-Start only the infrastructure, then run a service from your IDE or Maven:
-
-```bash
-docker compose up -d mysql activemq
-cd order-service && mvn spring-boot:run      # port 8081
-cd payment-service && mvn spring-boot:run    # port 8082
-```
-
-The defaults in each `application.yml` point at `localhost`. Every setting can be overridden with the environment variables `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` and `ACTIVEMQ_URL`.
-
-## Repository layout
+## Layout
 
 ```
-order-service/     Spring Boot app: orders and their outbox
-payment-service/   Spring Boot app: payments and their outbox
-mysql-init/        creates orders_db and payments_db with one user each
-docs/              design document and diagrams
+order-service/     orders, transactional outbox, payment-result consumer
+payment-service/   OrderCreated consumer, mocked gateway, outbox
+activemq/          image with individualDeadLetterStrategy (DLQ.<queue>)
+mysql-init/        creates both schemas and users
+docs/              design + retry/DLQ runbook
 docker-compose.yml
 ```
 
@@ -153,6 +193,7 @@ docker-compose.yml
 
 | Symptom | Fix |
 |---|---|
-| Port 3306, 8081, 8082, 8161 or 61616 already in use | Stop the other process, or change the left-hand port in `docker-compose.yml` |
-| A service container exited | `docker compose logs order-service` (or `payment-service`) shows why. After fixing it, `docker compose up -d` starts it again |
-| `Flyway ... checksum mismatch` | You edited an applied migration, run `docker compose down -v` |
+| Port 3306 / 8081 / 8082 / 8161 / 61616 in use | Stop the other process, or change the left-hand port in `docker-compose.yml` |
+| Service container exited | `docker compose logs order-service` (or `payment-service`), then `docker compose up -d` |
+| `Flyway ... checksum mismatch` | `docker compose down -v` |
+| `mvn test` fails on Java 23+ | Point `JAVA_HOME` at JDK 21 |

@@ -28,8 +28,8 @@ app:
     order-created: order.created
     payment-completed: payment.completed
     payment-failed: payment.failed
-    # Where unparseable (poison) OrderCreated messages are parked immediately.
-    # Messages that exhaust their redeliveries are moved by the broker to the same name.
+    # Poison messages are parked here immediately; exhausted redeliveries land here too
+    # (broker individualDeadLetterStrategy with prefix DLQ. — see activemq/Dockerfile).
     order-created-dlq: DLQ.order.created
   outbox:
     poll-interval-ms: 1000

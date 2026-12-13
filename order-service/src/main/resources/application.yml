@@ -26,10 +26,18 @@ spring:
 app:
   queues:
     order-created: order.created
+    payment-completed: payment.completed
+    payment-failed: payment.failed
   outbox:
     # How often the publisher polls the outbox table (ms)
     poll-interval-ms: 1000
     batch-size: 50
+  jms:
+    redelivery:
+      max-redeliveries: 5
+      initial-delay-ms: 2000
+      backoff-multiplier: 2.0
+      use-exponential-backoff: true
 
 management:
   endpoints:
