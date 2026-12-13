@@ -13,7 +13,8 @@ Architecture, use case and sequence diagrams and the data model are in [docs/des
 
 - Environment, schemas and both services start and connect to MySQL and ActiveMQ.
 - **Order Service** exposes the REST API, writes the order and outbox event in one transaction, and publishes `OrderCreated` to ActiveMQ.
-- Payment consumer, payment-result handling, retry/DLQ and the remaining docs are next.
+- **Payment Service** consumes `OrderCreated`, runs a mocked payment (idempotent on `order_id`), and publishes `PaymentCompleted` / `PaymentFailed`.
+- Order Service does **not** apply payment results yet, so order status stays `PAYMENT_PROCESSING` after payment. Custom per-queue DLQ config is next.
 
 ## Prerequisites
 
@@ -59,7 +60,22 @@ curl localhost:8081/api/orders/ORD-.../status
 curl -X POST localhost:8081/api/orders/ORD-.../cancel   # only while PENDING
 ```
 
-Within about a second the outbox publisher should move the order to `PAYMENT_PROCESSING` and put a message on the `order.created` queue (visible in the ActiveMQ console). Nothing consumes it yet.
+Within about a second the outbox publisher moves the order to `PAYMENT_PROCESSING`, Payment Service consumes the message, and you can look up the payment:
+
+```bash
+curl localhost:8082/api/payments/ORD-...
+```
+
+Expect `"status":"COMPLETED"` (or `"FAILED"` for declined cases below). The order itself stays `PAYMENT_PROCESSING` until the next step wires payment-result handling.
+
+Demo customers for the mock gateway:
+
+| customerId | Behaviour |
+|---|---|
+| any other | payment succeeds |
+| `9999` | declined → `PaymentFailed` |
+| `5556` | gateway fails twice, then succeeds (retry) |
+| `5555` | gateway always times out (retried, then dead-lettered) |
 
 | Method | Path | Result |
 |---|---|---|
@@ -67,11 +83,16 @@ Within about a second the outbox publisher should move the order to `PAYMENT_PRO
 | GET | `/api/orders/{orderId}` | `200`, `404` |
 | POST | `/api/orders/{orderId}/cancel` | `200`, `409` if not `PENDING`, `404` |
 | GET | `/api/orders/{orderId}/status` | `200` `{orderId, status}`, `404` |
+| GET | `/api/payments/{orderId}` | `200` payment view, `404` if not processed yet |
 
-### Run Order Service tests
+### Run tests
+
+Use **JDK 21** (Mockito in these tests does not support newer JDKs yet):
 
 ```bash
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)   # or your JDK 21 path
 cd order-service && mvn test
+cd ../payment-service && mvn test
 ```
 
 Uses an embedded ActiveMQ broker and H2 (MySQL mode). Docker is not required.

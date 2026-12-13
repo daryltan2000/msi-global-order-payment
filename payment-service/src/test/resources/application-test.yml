@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:payments-${random.uuid};MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+  activemq:
+    broker-url: vm://localhost?create=false
+    user:
+    password:
+  jms:
+    template:
+      receive-timeout: 3s
+
+app:
+  outbox:
+    poll-interval-ms: 3600000
+  jms:
+    redelivery:
+      max-redeliveries: 2
+      initial-delay-ms: 100
+      backoff-multiplier: 1.0
+      use-exponential-backoff: false

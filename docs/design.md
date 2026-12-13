@@ -21,8 +21,10 @@ flowchart LR
 
 ## Patterns used (so far)
 
-- **Transactional Outbox** (Order Service): `OrderCreated` is written to `outbox_events` in the same DB transaction as the order. A scheduled poller publishes it afterwards.
+- **Transactional Outbox** (both services): business change and outbox row commit together; a scheduled poller publishes afterwards.
 - **State**: `OrderStatus` declares legal transitions and `Order.transitionTo()` enforces them.
+- **Strategy**: `PaymentProcessor` with `MockPaymentProcessor`. A real gateway can replace the mock without touching transaction or messaging code.
+- **Idempotent consumer** (Payment Service): dedupe on `payment_transaction.order_id` (UNIQUE). A redelivered `OrderCreated` does not charge twice.
 
 ## Use case diagram
 
@@ -84,8 +86,24 @@ sequenceDiagram
     Note over O,ODB: one transaction
     O->>ODB: insert processed_events + order PAID / PAYMENT_FAILED
     O->>MQ: ACK
-    C->>O: GET /api/orders/{id}/status
+    C->>O: GET /api/orders/ORD-xxx/status
     O-->>C: PAID
+```
+
+## Sequence diagram - duplicate / crash before ACK
+
+```mermaid
+sequenceDiagram
+    participant MQ as ActiveMQ
+    participant P as PaymentService
+    participant PDB as payments_db
+
+    MQ->>P: OrderCreated EVT-1
+    P->>PDB: COMMIT payment_transaction order_id ORD-1
+    Note over P: crash before ACK
+    MQ->>P: redeliver OrderCreated EVT-1
+    P->>PDB: payment for ORD-1 already exists
+    P-->>MQ: ACK, nothing charged again
 ```
 
 ## Sequence diagram - ActiveMQ down
@@ -124,7 +142,7 @@ sequenceDiagram
 
     C->>O: POST /api/orders
     O->>ODB: orders PENDING + outbox NEW
-    C->>O: POST /api/orders/{id}/cancel
+    C->>O: POST /api/orders/ORD-xxx/cancel
     Note over O,ODB: one transaction
     O->>ODB: order CANCELLED + outbox SKIPPED
     Pub->>ODB: fetch NEW (empty for this order)

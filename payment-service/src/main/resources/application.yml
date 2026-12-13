@@ -20,12 +20,37 @@ spring:
     password: ${ACTIVEMQ_PASSWORD:admin}
     pool:
       enabled: false
+  jackson:
+    default-property-inclusion: non_null
+
+app:
+  queues:
+    order-created: order.created
+    payment-completed: payment.completed
+    payment-failed: payment.failed
+    # Where unparseable (poison) OrderCreated messages are parked immediately.
+    # Messages that exhaust their redeliveries are moved by the broker to the same name.
+    order-created-dlq: DLQ.order.created
+  outbox:
+    poll-interval-ms: 1000
+    batch-size: 50
+  jms:
+    redelivery:
+      max-redeliveries: 5
+      initial-delay-ms: 2000
+      backoff-multiplier: 2.0
+      use-exponential-backoff: true
+  payment:
+    # --- mocked payment gateway rules ---
+    supported-currencies: SGD,USD,EUR,GBP,MYR
+    max-amount: 10000.00          # above this -> permanent failure (business rule)
+    declined-customer-id: 9999    # always declined -> permanent failure (INSUFFICIENT_FUNDS)
+    timeout-customer-id: 5555     # gateway always times out -> transient, ends up in DLQ
+    flaky-customer-id: 5556       # gateway times out for the first N attempts, then succeeds
+    flaky-failures: 2
 
 management:
   endpoints:
     web:
       exposure:
         include: health,info
-  endpoint:
-    health:
-      show-details: always
