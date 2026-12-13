@@ -138,13 +138,26 @@ Detail, which tests cover each case, and DLQ replay: [docs/design.md](docs/desig
 
 ## Tests
 
-Use **JDK 21** (Mockito / Byte Buddy in these tests do not support newer JDKs yet):
+Use **JDK 21** (Mockito / Byte Buddy in these tests do not support newer JDKs yet). Point `JAVA_HOME` at a JDK 21 install, then run the tests:
 
 ```bash
+# macOS
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+
+# Linux (adjust the path to your install; examples below)
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
+# export JAVA_HOME=/usr/lib/jvm/temurin-21-jdk-amd64
+
+# Windows (PowerShell) — adjust the path to your install
+# $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-21"
+# $env:JAVA_HOME = "C:\Program Files\Java\jdk-21"
+
+java -version   # should report 21.x
 cd order-service && mvn test       # unit, API, TX, outbox, payment-result, DLQ
 cd ../payment-service && mvn test  # processor, idempotency, crash-before-ACK, retry/DLQ
 ```
+
+On Windows Command Prompt use `set JAVA_HOME=...` instead of `$env:JAVA_HOME`. If `java -version` is already 21 and Maven uses that JDK, you can skip setting `JAVA_HOME`.
 
 Embedded ActiveMQ + H2 (MySQL mode). Docker is not required for tests.
 
@@ -196,4 +209,4 @@ docker-compose.yml
 | Port 3306 / 8081 / 8082 / 8161 / 61616 in use | Stop the other process, or change the left-hand port in `docker-compose.yml` |
 | Service container exited | `docker compose logs order-service` (or `payment-service`), then `docker compose up -d` |
 | `Flyway ... checksum mismatch` | `docker compose down -v` |
-| `mvn test` fails on Java 23+ | Point `JAVA_HOME` at JDK 21 |
+| `mvn test` fails on Java 23+ | Point `JAVA_HOME` at JDK 21 (see [Tests](#tests) for macOS / Linux / Windows) |
