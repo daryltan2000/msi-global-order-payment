@@ -1,5 +1,9 @@
 # Design
 
+Order and Payment platform: two Spring Boot services, each with its own MySQL schema, coordinated through ActiveMQ. Consistency is strict (ACID) inside a service and eventual between services.
+
+How to run the system, try demos, and run tests: see the root [README.md](../README.md). Retry / DLQ operations: [retry-dlq.md](retry-dlq.md).
+
 ## Architecture
 
 ```mermaid
@@ -16,16 +20,30 @@ flowchart LR
 
 | Concern | Choice |
 |---|---|
-| Services | `order-service` (8081) and `payment-service` (8082), separate Maven projects and Spring Boot apps |
+| Services | `order-service` (8081) and `payment-service` (8082), separate Maven / Spring Boot apps |
 | Data | One MySQL server, **one schema and one DB user per service** (`orders_db`/`order_app`, `payments_db`/`payment_app`). No cross-schema access. Schema managed by Flyway. |
-| Messaging | ActiveMQ Classic. Queues: `order.created`, `payment.completed`, `payment.failed` |
+| Messaging | ActiveMQ Classic. Queues: `order.created`, `payment.completed`, `payment.failed`. Dead letters: `DLQ.<queue>`. |
+| Consistency | ACID within each service (order + outbox, payment + outbox). Eventual consistency across services via at-least-once events and idempotent consumers. |
 
-## Patterns used (so far)
+## Patterns
 
-- **Transactional Outbox** (both services): business change and outbox row commit together; a scheduled poller publishes afterwards.
-- **State**: `OrderStatus` declares legal transitions and `Order.transitionTo()` enforces them.
-- **Strategy**: `PaymentProcessor` with `MockPaymentProcessor`. A real gateway can replace the mock without touching transaction or messaging code.
-- **Idempotent consumer** (Payment Service): dedupe on `payment_transaction.order_id` (UNIQUE). A redelivered `OrderCreated` does not charge twice.
+### Microservice patterns
+
+| Pattern | Where | Why |
+|---|---|---|
+| **Database per service** | Separate schemas and DB users | Each service owns its data; no shared tables or foreign keys across services |
+| **Transactional Outbox** | Both services (`outbox_events`) | Business write and event are one local transaction; a poller publishes to ActiveMQ afterwards |
+| **Event-driven choreography** | `OrderCreated` → payment → `PaymentCompleted` / `PaymentFailed` | No central orchestrator; each service reacts to events |
+| **Idempotent consumer** | Payment: unique `order_id`. Order: `processed_events.event_id` | At-least-once delivery (redelivery, duplicate publish, DLQ replay) must not charge or apply a result twice |
+
+### OOAD patterns
+
+| Pattern | Where | Why |
+|---|---|---|
+| **Strategy** | `PaymentProcessor` / `MockPaymentProcessor` | Payment gateway is swappable without changing transaction or messaging code |
+| **State** | `OrderStatus` + `Order.transitionTo()` | Legal status transitions live with the status; illegal moves throw instead of scattering if/else |
+
+Reliability around messaging (client redelivery, exponential back-off, per-queue DLQ) is documented in [retry-dlq.md](retry-dlq.md).
 
 ## Use case diagram
 
@@ -150,7 +168,7 @@ sequenceDiagram
     Note over Pub,MQ: nothing is published
 ```
 
-Cancel marks every remaining `NEW` outbox row `SKIPPED` in the same transaction. The publisher also re-checks `stillPublishable` just before sending, which narrows the race if cancel commits after the poller fetched the row. A send that already left the process cannot be recalled; that residual window needs compensation (see payment-result handling later).
+Cancel marks every remaining `NEW` outbox row `SKIPPED` in the same transaction. The publisher also re-checks `stillPublishable` just before sending, which narrows the race if cancel commits after the poller fetched the row. A send that already left the process cannot be recalled; that residual window needs compensation (e.g. a refund if payment still completes).
 
 ## Order states
 
