@@ -90,6 +90,7 @@ sequenceDiagram
 
 ## Sequence diagram - ActiveMQ down
 
+```mermaid
 sequenceDiagram
     participant C as Client
     participant O as OrderService
